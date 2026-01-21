@@ -4,10 +4,40 @@ import os
 import socket
 import json
 import logging
+import time
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any, AsyncIterator
 
 from mcp.server.fastmcp import FastMCP, Context
+
+##############################################################################
+# SCREENSHOT CONFIGURATION
+##############################################################################
+
+# Use home directory instead of /tmp to avoid snap sandboxing issues
+SCREENSHOT_DIR = Path.home() / "pymol_screenshots"
+SCREENSHOT_DIR.mkdir(exist_ok=True)
+
+_screenshot_counter = 0
+_max_screenshots = 20  # Default, user-configurable
+
+
+def get_screenshot_path() -> Path:
+    """Get next screenshot path, auto-cleanup old ones if over limit."""
+    global _screenshot_counter
+    _screenshot_counter += 1
+
+    # Auto-cleanup: delete oldest if over limit
+    existing = sorted(SCREENSHOT_DIR.glob("view_*.png"))
+    while len(existing) >= _max_screenshots:
+        try:
+            existing[0].unlink()
+        except OSError:
+            pass
+        existing.pop(0)
+
+    return SCREENSHOT_DIR / f"view_{_screenshot_counter:04d}.png"
 
 ##############################################################################
 # PYMOL COMMAND DEFINITIONS AND ERROR PATTERNS (Provided by user)
@@ -1020,6 +1050,21 @@ def build_pymol_code(command_name: str, param_values: Dict[str, Any]) -> str:
         color_val = param_values["color"]
         selection = param_values["selection"]
         py_code.append(f"cmd.color('{color_val}', '{selection}')")
+    elif command_name == "turn":
+        axis = param_values["axis"]
+        angle = param_values["angle"]
+        py_code.append(f"cmd.turn('{axis}', {angle})")
+    elif command_name == "move":
+        axis = param_values["axis"]
+        distance = param_values["distance"]
+        py_code.append(f"cmd.move('{axis}', {distance})")
+    elif command_name == "png":
+        filename = param_values["filename"]
+        options = param_values.get("options", "")
+        if options.strip():
+            py_code.append(f"cmd.png('{filename}', {options})")
+        else:
+            py_code.append(f"cmd.png('{filename}')")
     else:
         # fallback, naive approach: "cmd.do('original command')"
         # build the original command as a string
@@ -1064,24 +1109,116 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict]:
             _global_connection = None
         logger.info("PyMOL MCP server shut down.")
 
-mcp = FastMCP("PyMOLMCPServer",
-              description="PyMOL integration with advanced command parsing",
-              lifespan=server_lifespan)
+mcp = FastMCP("PyMOLMCPServer", lifespan=server_lifespan)
 
 ##############################################################################
 # MCP TOOL: parse_and_execute
 ##############################################################################
 
+def generate_natural_response(user_input: str) -> str:
+    """
+    Generate a natural language description of what the PyMOL command did.
+    """
+    text = user_input.strip().lower()
+    parts = text.split()
+    cmd_name = parts[0] if parts else ""
+
+    # Parse the command for natural language generation
+    if cmd_name == "fetch":
+        code = parts[1].upper() if len(parts) > 1 else "structure"
+        return f"Fetched {code} from the PDB"
+    elif cmd_name == "load":
+        filename = parts[1] if len(parts) > 1 else "file"
+        return f"Loaded {filename}"
+    elif cmd_name == "show":
+        rep = parts[1] if len(parts) > 1 else "representation"
+        sel = parts[2] if len(parts) > 2 else "all"
+        return f"Showing {rep} for {sel}"
+    elif cmd_name == "hide":
+        rep = parts[1] if len(parts) > 1 else "representation"
+        sel = parts[2] if len(parts) > 2 else "all"
+        return f"Hid {rep} for {sel}"
+    elif cmd_name == "color":
+        color = parts[1] if len(parts) > 1 else "color"
+        sel = parts[2] if len(parts) > 2 else "all"
+        return f"Colored {sel} {color}"
+    elif cmd_name == "as":
+        rep = parts[1] if len(parts) > 1 else "representation"
+        sel = parts[2] if len(parts) > 2 else "all"
+        return f"Set {sel} to {rep} representation"
+    elif cmd_name == "select":
+        name = parts[1] if len(parts) > 1 else "selection"
+        return f"Created selection '{name}'"
+    elif cmd_name == "zoom":
+        sel = parts[1] if len(parts) > 1 else "all"
+        return f"Zoomed to {sel}"
+    elif cmd_name == "center":
+        sel = parts[1] if len(parts) > 1 else "all"
+        return f"Centered view on {sel}"
+    elif cmd_name == "orient":
+        sel = parts[1] if len(parts) > 1 else "all"
+        return f"Oriented view to {sel}"
+    elif cmd_name == "reset":
+        return "Reset the view"
+    elif cmd_name == "delete":
+        obj = parts[1] if len(parts) > 1 else "object"
+        return f"Deleted {obj}"
+    elif cmd_name == "remove":
+        sel = parts[1] if len(parts) > 1 else "selection"
+        return f"Removed atoms in {sel}"
+    elif cmd_name == "cartoon":
+        style = parts[1] if len(parts) > 1 else "style"
+        return f"Set cartoon style to {style}"
+    elif cmd_name == "spectrum":
+        return "Applied spectrum coloring"
+    elif cmd_name == "distance":
+        return "Measured distance"
+    elif cmd_name == "angle":
+        return "Measured angle"
+    elif cmd_name == "align":
+        mobile = parts[1] if len(parts) > 1 else "mobile"
+        target = parts[2] if len(parts) > 2 else "target"
+        return f"Aligned {mobile} to {target}"
+    elif cmd_name == "super":
+        mobile = parts[1] if len(parts) > 1 else "mobile"
+        target = parts[2] if len(parts) > 2 else "target"
+        return f"Superimposed {mobile} onto {target}"
+    elif cmd_name == "set":
+        setting = parts[1] if len(parts) > 1 else "setting"
+        value = parts[2] if len(parts) > 2 else "value"
+        return f"Set {setting} to {value}"
+    elif cmd_name == "turn":
+        axis = parts[1] if len(parts) > 1 else "axis"
+        angle = parts[2] if len(parts) > 2 else "90"
+        return f"Rotated view {angle}° around {axis}-axis"
+    elif cmd_name == "move":
+        axis = parts[1] if len(parts) > 1 else "axis"
+        dist = parts[2] if len(parts) > 2 else "1"
+        return f"Moved camera {dist} along {axis}-axis"
+    elif cmd_name == "ray":
+        return "Ray-traced the scene"
+    elif cmd_name == "png":
+        filename = parts[1] if len(parts) > 1 else "image"
+        return f"Saved image to {filename}"
+    elif cmd_name == "save":
+        filename = parts[1] if len(parts) > 1 else "file"
+        return f"Saved to {filename}"
+    elif cmd_name.startswith("util."):
+        return f"Applied {cmd_name} coloring"
+    else:
+        return f"Executed: {user_input}"
+
+
 @mcp.tool()
 def parse_and_execute(ctx: Context, user_input: str) -> str:
     """
-    Parses a text command against PYMOL_COMMANDS, builds PyMOL code, 
+    Parses a text command against PYMOL_COMMANDS, builds PyMOL code,
     executes it, and analyzes any error patterns in the output.
     """
     try:
         code = parse_pymol_input(user_input)
     except ValueError as ve:
-        return f"No recognized PyMOL command or parameter issue: {ve}"
+        return f"Could not parse command: {ve}"
     except Exception as e:
         return f"Parsing error: {e}"
 
@@ -1095,16 +1232,216 @@ def parse_and_execute(ctx: Context, user_input: str) -> str:
             # If there's output, check known error patterns
             check_err = analyze_pymol_output(out)
             if check_err:
-                return f"PyMOL command completed but possible error:\n{check_err}\nRaw Output:\n{out}"
-            return out or "Command executed (no output)."
+                return f"Warning: {check_err}"
+            # Return natural language description
+            return generate_natural_response(user_input)
         else:
             msg = response.get("message","Unknown error")
             check_err = analyze_pymol_output(msg)
             if check_err:
-                return f"Command failed: {check_err}"
-            return f"Command error: {msg}"
+                return f"Failed: {check_err}"
+            return f"Error: {msg}"
     except Exception as e:
-        return f"Execution error: {e}"
+        return f"Connection error: {e}"
+
+
+##############################################################################
+# SCREENSHOT TOOLS
+##############################################################################
+
+@mcp.tool()
+def take_screenshot(ctx: Context, width: int = 200, height: int = 200) -> str:
+    """
+    Capture screenshot of current PyMOL view at specified resolution.
+
+    Args:
+        width: Image width in pixels (default 200)
+        height: Image height in pixels (default 200)
+
+    Returns:
+        Path to saved PNG file. Use Claude Code's Read tool to view it.
+    """
+    try:
+        conn = get_pymol_connection()
+    except Exception as e:
+        return f"Connection error: {e}"
+
+    output_path = get_screenshot_path()
+
+    # Ensure directory exists before PyMOL tries to write
+    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Delete any existing file to avoid returning stale screenshots
+    if output_path.exists():
+        try:
+            output_path.unlink()
+        except OSError:
+            pass
+
+    # Record time before screenshot to verify file is newly created
+    time_before = time.time()
+
+    # Use draw to render at specific resolution without resizing viewport
+    code = f"from pymol import cmd; cmd.draw({width}, {height}); cmd.png('{output_path}')"
+
+    try:
+        response = conn.send_command(code)
+
+        # Check response status
+        status = response.get("status", "unknown")
+        if status != "success":
+            return f"PyMOL error: {response.get('message', response)}"
+
+        # Give PyMOL time to write the file
+        for _ in range(10):
+            time.sleep(0.2)
+            if output_path.exists() and output_path.stat().st_size > 0:
+                # Verify file was created after we sent the command
+                if output_path.stat().st_mtime >= time_before:
+                    break
+
+        if output_path.exists() and output_path.stat().st_size > 0:
+            if output_path.stat().st_mtime >= time_before:
+                return str(output_path)
+            else:
+                return f"Failed: screenshot file was not updated (stale file detected)"
+        else:
+            return f"Failed: file not created. Path: {output_path}, Response: {response}"
+    except Exception as e:
+        return f"Screenshot failed: {e}"
+
+
+@mcp.tool()
+def take_all_views(ctx: Context, width: int = 200, height: int = 200) -> str:
+    """
+    Capture screenshots from all 6 orthogonal views (90-degree angles).
+
+    Views captured: front, back, left, right, top, bottom.
+
+    Args:
+        width: Image width in pixels (default 200)
+        height: Image height in pixels (default 200)
+
+    Returns:
+        Paths to all saved PNG files.
+    """
+    from PIL import Image
+
+    try:
+        conn = get_pymol_connection()
+    except Exception as e:
+        return f"Connection error: {e}"
+
+    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Define the 6 orthogonal views with their rotations from reset position
+    views = [
+        ("front", "cmd.reset(); cmd.orient()"),
+        ("back", "cmd.reset(); cmd.orient(); cmd.turn('y', 180)"),
+        ("right", "cmd.reset(); cmd.orient(); cmd.turn('y', -90)"),
+        ("left", "cmd.reset(); cmd.orient(); cmd.turn('y', 90)"),
+        ("top", "cmd.reset(); cmd.orient(); cmd.turn('x', -90)"),
+        ("bottom", "cmd.reset(); cmd.orient(); cmd.turn('x', 90)"),
+    ]
+
+    saved_paths = []
+    images = []
+
+    for view_name, rotation_code in views:
+        output_path = SCREENSHOT_DIR / f"view_{view_name}.png"
+
+        # Delete existing file
+        if output_path.exists():
+            try:
+                output_path.unlink()
+            except OSError:
+                pass
+
+        time_before = time.time()
+
+        # Rotate to view, render, and save
+        code = f"from pymol import cmd; {rotation_code}; cmd.draw({width}, {height}); cmd.png('{output_path}')"
+
+        try:
+            response = conn.send_command(code)
+
+            # Wait for file to be written
+            for _ in range(10):
+                time.sleep(0.2)
+                if output_path.exists() and output_path.stat().st_size > 0:
+                    if output_path.stat().st_mtime >= time_before:
+                        break
+
+            if output_path.exists() and output_path.stat().st_size > 0:
+                saved_paths.append(str(output_path))
+                images.append((view_name, Image.open(output_path)))
+            else:
+                saved_paths.append(f"{view_name}: FAILED")
+        except Exception as e:
+            saved_paths.append(f"{view_name}: ERROR - {e}")
+
+    # Create composite image (3 columns x 2 rows)
+    if len(images) == 6:
+        composite_path = SCREENSHOT_DIR / "view_composite.png"
+        composite = Image.new('RGBA', (width * 3, height * 2), (0, 0, 0, 255))
+
+        positions = [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
+        for (name, img), (col, row) in zip(images, positions):
+            composite.paste(img, (col * width, row * height))
+
+        composite.save(composite_path)
+        return str(composite_path)
+
+    return "\n".join(saved_paths)
+
+
+@mcp.tool()
+def list_screenshots(ctx: Context) -> str:
+    """List all captured PyMOL screenshots in the current session."""
+    screenshots = sorted(SCREENSHOT_DIR.glob("view_*.png"))
+    if not screenshots:
+        return f"No screenshots captured yet.\nDirectory: {SCREENSHOT_DIR}"
+
+    result = f"Screenshots ({len(screenshots)}/{_max_screenshots} max):\n"
+    for ss in screenshots:
+        try:
+            stat = ss.stat()
+            result += f"  {ss} ({stat.st_size // 1024}KB)\n"
+        except OSError:
+            result += f"  {ss} (file error)\n"
+    return result
+
+
+@mcp.tool()
+def clear_screenshots(ctx: Context) -> str:
+    """Delete all captured PyMOL screenshots."""
+    global _screenshot_counter
+    count = 0
+    for f in SCREENSHOT_DIR.glob("view_*.png"):
+        try:
+            f.unlink()
+            count += 1
+        except OSError:
+            pass
+    _screenshot_counter = 0
+    return f"Deleted {count} screenshots from {SCREENSHOT_DIR}"
+
+
+@mcp.tool()
+def configure_screenshots(ctx: Context, max_count: int = 20) -> str:
+    """
+    Configure screenshot auto-cleanup threshold.
+
+    Args:
+        max_count: Maximum screenshots to keep (oldest auto-deleted when exceeded)
+    """
+    global _max_screenshots
+    if max_count < 1:
+        return "Error: max_count must be at least 1"
+    if max_count > 100:
+        return "Error: max_count cannot exceed 100"
+    _max_screenshots = max_count
+    return f"Screenshot limit set to {max_count}. Oldest will be auto-deleted when exceeded."
 
 ##############################################################################
 # ENTRY POINT

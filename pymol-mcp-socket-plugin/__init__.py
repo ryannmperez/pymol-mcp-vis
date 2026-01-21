@@ -26,10 +26,53 @@ current_port = 9876  # Default port
 
 def __init_plugin__(app=None):
     '''
-    Add an entry to the PyMOL "Plugin" menu
+    Add an entry to the PyMOL "Plugin" menu and auto-start the socket server.
     '''
     from pymol.plugins import addmenuitemqt
     addmenuitemqt('PyMol MCP Socket Plugin', run_plugin_gui)
+
+    # Auto-start the socket server on port 9876
+    _auto_start_socket_server()
+
+
+def _auto_start_socket_server():
+    '''
+    Automatically start the socket server on port 9876 when the plugin loads.
+    '''
+    global socket_server, listening, current_port
+    from pymol import cmd
+
+    # Define the command executor (same logic as in make_dialog)
+    def execute_pymol_command(code):
+        try:
+            import io
+            from contextlib import redirect_stdout
+
+            exec_globals = {"cmd": cmd, "__builtins__": __builtins__}
+            output_buffer = io.StringIO()
+            with redirect_stdout(output_buffer):
+                exec(code, exec_globals)
+
+            output = output_buffer.getvalue()
+            if output:
+                return {"executed": True, "output": output}
+            elif '_result' in exec_globals:
+                return {"executed": True, "output": str(exec_globals['_result'])}
+            return {"executed": True, "output": "Command executed successfully (no output)"}
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return {"executed": False, "error": str(e)}
+
+    # Start the socket server
+    current_port = 9876
+    socket_server = SocketServer(port=current_port)
+    if socket_server.start(execute_pymol_command):
+        listening = True
+        print(f"[MCP] Auto-started socket server on port {current_port}")
+    else:
+        print(f"[MCP] Failed to auto-start socket server on port {current_port}")
+
 
 class SocketServer:
     def __init__(self, host='localhost', port=9876):
@@ -185,7 +228,13 @@ def make_dialog():
     
     # Set up socket controls
     form.input_port.setValue(current_port)
-    update_status_label(form, "Not listening")
+
+    # Reflect current server state (may have auto-started)
+    if listening:
+        form.button_toggle_listening.setText("Stop Listening")
+        update_status_label(form, f"Listening on port {current_port}")
+    else:
+        update_status_label(form, "Not listening")
     
     # Define a function to execute PyMOL commands and capture output
     def execute_pymol_command(code):

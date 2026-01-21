@@ -1,6 +1,15 @@
-# PyMOL-MCP: Integrating PyMOL with Claude AI
+# PyMOL-MCP-Vis: PyMOL + Claude AI with Visual Feedback
 
-PyMOL-MCP connects PyMOL to Claude AI through the Model Context Protocol (MCP), enabling Claude to directly interact with and control PyMOL. This powerful integration allows for conversational structural biology, molecular visualization, and analysis through natural language.
+> **Forked from [vrtejus/pymol-mcp](https://github.com/vrtejus/pymol-mcp)** - Credit to the original author for the core MCP integration.
+
+PyMOL-MCP-Vis extends the original PyMOL-MCP with **screenshot capture capabilities**, enabling Claude to actually see and analyze molecular structures visually. This allows for true visual feedback loops in structural biology workflows.
+
+## What's New in This Fork
+
+- **Screenshot capture** - `take_screenshot(width, height)` captures the current PyMOL view
+- **All-views composite** - `take_all_views()` captures 6 orthogonal views (front, back, left, right, top, bottom) in a single composite image
+- **Visual feedback loop** - Claude can now execute commands AND verify the results visually
+- **Optimized defaults** - 200x200px default size balances quality and token efficiency
 
 
 
@@ -45,8 +54,8 @@ For other platforms, visit the [UV installation guide](https://docs.astral.sh/uv
 ### Step 2: Clone the Repository
 
 ```bash
-git clone https://github.com/vrtejus/pymol-mcp
-cd pymol-mcp
+git clone https://github.com/ryannmperez/pymol-mcp-vis
+cd pymol-mcp-vis
 ```
 
 ### Step 3: Set Up the Environment
